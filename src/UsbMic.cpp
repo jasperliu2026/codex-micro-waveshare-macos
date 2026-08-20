@@ -49,6 +49,9 @@ extern "C" uint8_t __wrap_tinyusb_add_string_descriptor(const char* value) {
 
 namespace {
 
+constexpr uint32_t kSampleRate = 48000;
+constexpr size_t kDmaFrames = 480;
+
 #if defined(CODEX_STOPWATCH_WAVESHARE_MIC)
 // ---------------------------------------------------------------------------
 // Waveshare 1.75C capture backend: onboard ES7210 dual digital mics over the
@@ -148,7 +151,6 @@ bool initI2sRx() {
   stdCfg.slot_cfg.ws_width = 16;
   stdCfg.slot_cfg.ws_pol = false;
   stdCfg.slot_cfg.bit_shift = true;
-  stdCfg.slot_cfg.msb_right = false;
   stdCfg.slot_cfg.big_endian = false;
   stdCfg.slot_cfg.bit_order_lsb = false;
   stdCfg.slot_cfg.left_align = true;
@@ -184,11 +186,12 @@ bool begin() {
 }
 
 bool record(int16_t* monoOut, size_t samples, uint32_t rate) {
+  (void)rate;
   if (!capturing.load(std::memory_order_acquire) || rxHandle == nullptr) {
     return false;
   }
   // ES7210 outputs stereo frames; read into a scratch stereo buffer and mix.
-  static std::array<int32_t, kDmaFrames * 2> stereo = {};
+  static std::array<int16_t, kDmaFrames * 2> stereo = {};
   constexpr size_t frameBytes = kDmaFrames * 2 * sizeof(int16_t);
   size_t bytesRead = 0;
   if (i2s_channel_read(rxHandle, stereo.data(), frameBytes, &bytesRead, 100) !=
@@ -247,13 +250,11 @@ struct WaveshareMicProxy {
 
 
 
-constexpr uint32_t kSampleRate = 48000;
 constexpr uint32_t kBlockDurationMs = 10;
 constexpr size_t kSamplesPerBlock =
     kSampleRate * kBlockDurationMs / 1000;
 constexpr size_t kBlockBytes = kSamplesPerBlock * sizeof(int16_t);
 constexpr UBaseType_t kQueuedBlocks = 2;
-constexpr size_t kDmaFrames = 480;
 constexpr uint32_t kTaskStackBytes = 4096;
 constexpr UBaseType_t kUsbTaskPriority = 3;
 constexpr UBaseType_t kCaptureTaskPriority = kUsbTaskPriority + 1;
@@ -261,6 +262,11 @@ constexpr size_t kStartupSilenceBytes = 256;
 constexpr uint32_t kStartupPrefillWriteLimit = 8;
 constexpr uint32_t kStartupTopUpPollMs = 1;
 constexpr uint32_t kChimeIdleGuardMs = 200;
+#if CODEX_STOPWATCH_USB_MIC_SYNTHETIC || defined(CODEX_STOPWATCH_WAVESHARE_MIC)
+constexpr unsigned kLocalChimeAvailable = 0;
+#else
+constexpr unsigned kLocalChimeAvailable = 1;
+#endif
 
 enum class ChimePhase : uint8_t {
   Idle,
@@ -1077,6 +1083,30 @@ void markCaptureHardwareFailed() {
   }
 }
 
+#if defined(CODEX_STOPWATCH_WAVESHARE_MIC)
+void captureAudio(void*) {
+  for (;;) {
+    uint32_t generation = 0;
+    const bool startedActive = snapshotActiveGeneration(&generation);
+    if (!ws_mic::record(captureBuffers[0], kSamplesPerBlock, kSampleRate)) {
+      Serial.println("USB mic Waveshare capture failed");
+      markCaptureHardwareFailed();
+      captureTask = nullptr;
+      vTaskDelete(nullptr);
+      return;
+    }
+
+    const bool active = usbMicActive.load(std::memory_order_acquire);
+    const bool stale =
+        !startedActive ||
+        streamGeneration.load(std::memory_order_acquire) != generation;
+    noteCaptured(!startedActive || !active, stale);
+    if (startedActive && active && !stale) {
+      enqueueLatest(captureBuffers[0], generation);
+    }
+  }
+}
+#else
 bool queueInitialCaptureBlocks(size_t* nextBuffer) {
   *nextBuffer = 0;
   while (M5.Mic.isRecording() < 2) {
@@ -1292,6 +1322,7 @@ void captureAudio(void*) {
     nextBuffer ^= 1;
   }
 }
+#endif
 
 #endif
 
@@ -1316,8 +1347,12 @@ void stopPipeline() {
     usbFifoMutex = nullptr;
   }
 #if !CODEX_STOPWATCH_USB_MIC_SYNTHETIC
+#if defined(CODEX_STOPWATCH_WAVESHARE_MIC)
+  ws_mic::end();
+#else
   M5.Mic.end();
   stopLocalSpeaker();
+#endif
 #endif
   audioCard.end();
   pipelineStarted.store(false, std::memory_order_release);
@@ -1334,6 +1369,14 @@ bool begin() {
   M5.Speaker.end();
 
 #if !CODEX_STOPWATCH_USB_MIC_SYNTHETIC
+#if defined(CODEX_STOPWATCH_WAVESHARE_MIC)
+  if (!ws_mic::begin()) {
+    Serial.println("USB mic Waveshare capture setup failed");
+    pipelineStarted.store(false, std::memory_order_release);
+    return false;
+  }
+  captureHardwareReady.store(true, std::memory_order_release);
+#else
   configureLocalSpeaker();
   buildCompletionChime();
 
@@ -1388,13 +1431,18 @@ bool begin() {
   }
   captureHardwareReady.store(true, std::memory_order_release);
 #endif
+#endif
 
   audioQueue = xQueueCreateStatic(kQueuedBlocks, sizeof(AudioBlock),
                                   audioQueueStorage, &audioQueueControl);
   if (audioQueue == nullptr) {
     Serial.println("USB mic audio queue allocation failed");
 #if !CODEX_STOPWATCH_USB_MIC_SYNTHETIC
+#if defined(CODEX_STOPWATCH_WAVESHARE_MIC)
+    ws_mic::end();
+#else
     M5.Mic.end();
+#endif
 #endif
     pipelineStarted.store(false, std::memory_order_release);
     return false;
@@ -1456,7 +1504,7 @@ bool begin() {
       "m5_dc_servo=disabled local_chime=%u chime_guard_ms=%lu "
       "synthetic=%u\n",
       static_cast<unsigned long>(kStartupPrefillWriteLimit),
-      CODEX_STOPWATCH_USB_MIC_SYNTHETIC ? 0U : 1U,
+      kLocalChimeAvailable,
       static_cast<unsigned long>(kChimeIdleGuardMs),
       CODEX_STOPWATCH_USB_MIC_SYNTHETIC ? 1U : 0U);
   return true;
@@ -1477,7 +1525,7 @@ ChimeRequestResult requestCompletionChime() {
 
   chimeAlt1Baseline.store(alt1Baseline, std::memory_order_release);
 
-#if CODEX_STOPWATCH_USB_MIC_SYNTHETIC
+#if CODEX_STOPWATCH_USB_MIC_SYNTHETIC || defined(CODEX_STOPWATCH_WAVESHARE_MIC)
   armChimeStatus(false);
   finishChime(ChimeResult::Unsupported);
   return ChimeRequestResult::Unsupported;

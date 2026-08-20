@@ -50,6 +50,9 @@ class CodexMicroBle {
   void poll();
   void setBattery(uint8_t percentage, bool charging);
   void sendKey(const char* key, uint8_t action, int8_t agent = -1);
+#if defined(CODEX_STOPWATCH_MACOS)
+  void sendUndoShortcut();
+#endif
   void sendJoystick(float angle, float distance);
   bool connected();
   CodexMicroState snapshot();
@@ -113,6 +116,9 @@ class CodexMicroBle {
   BLEServer* server_ = nullptr;
   BLEService* hidService_ = nullptr;
   BLECharacteristic* input_ = nullptr;
+#if defined(CODEX_STOPWATCH_MACOS)
+  BLECharacteristic* keyboardInput_ = nullptr;
+#endif
   BLECharacteristic* battery_ = nullptr;
   SemaphoreHandle_t stateMutex_ = nullptr;
   QueueHandle_t outputQueue_ = nullptr;

@@ -39,6 +39,11 @@ constexpr char kQuotaWriteUuid[] = "7f0d4e66-2ac2-4a71-bfbe-4ef61a0e5c02";
 constexpr char kControlServiceUuid[] = "5f9d4e66-2ac2-4a71-bfbe-4ef61a0e5c11";
 constexpr size_t kPayloadSize = 61;
 constexpr size_t kReportBodySize = 63;
+#if defined(CODEX_STOPWATCH_MACOS)
+constexpr uint8_t kKeyboardReportId = 7;
+constexpr uint8_t kLeftGuiModifier = 0x08;
+constexpr uint8_t kKeyboardZ = 0x1D;
+#endif
 #if defined(CODEX_STOPWATCH_USB_MIC)
 constexpr int16_t kBootloaderMinimumVbusMv = 4000;
 constexpr uint32_t kBootloaderRestartDelayMs = 400;
@@ -66,7 +71,33 @@ const uint8_t kReportMap[] = {
     0x95, 0x3F,              // Report Count (63)
     0x09, 0x02,              // Usage (2)
     0x91, 0x02,              // Output (Data, Variable, Absolute)
+    0xC0,                    // End Collection
+#if defined(CODEX_STOPWATCH_MACOS)
+    0x05, 0x01,              // Usage Page (Generic Desktop)
+    0x09, 0x06,              // Usage (Keyboard)
+    0xA1, 0x01,              // Collection (Application)
+    0x85, kKeyboardReportId, // Report ID (7)
+    0x05, 0x07,              // Usage Page (Keyboard)
+    0x19, 0xE0,              // Usage Minimum (Left Control)
+    0x29, 0xE7,              // Usage Maximum (Right GUI)
+    0x15, 0x00,              // Logical Minimum (0)
+    0x25, 0x01,              // Logical Maximum (1)
+    0x75, 0x01,              // Report Size (1)
+    0x95, 0x08,              // Report Count (8)
+    0x81, 0x02,              // Input (Data, Variable, Absolute)
+    0x95, 0x01,              // Report Count (1)
+    0x75, 0x08,              // Report Size (8)
+    0x81, 0x01,              // Input (Constant)
+    0x95, 0x06,              // Report Count (6)
+    0x75, 0x08,              // Report Size (8)
+    0x15, 0x00,              // Logical Minimum (0)
+    0x25, 0x65,              // Logical Maximum (101)
+    0x05, 0x07,              // Usage Page (Keyboard)
+    0x19, 0x00,              // Usage Minimum (0)
+    0x29, 0x65,              // Usage Maximum (101)
+    0x81, 0x00,              // Input (Data, Array)
     0xC0                     // End Collection
+#endif
 };
 
 class SecurityCallbacks final : public BLESecurityCallbacks {
@@ -139,6 +170,7 @@ class CodexMicroBle::ServerCallbacks final : public BLEServerCallbacks {
       // ignored by the host (esp-idf IDFGH-14581 / PR #15337). Force the
       // local CCCD value to "notifications enabled" so Windows accepts the
       // input reports and the ChatGPT app receives key presses.
+#if !defined(CODEX_STOPWATCH_MACOS)
       if (owner_.input_ != nullptr) {
         BLEDescriptor* cccd =
             owner_.input_->getDescriptorByUUID(BLEUUID(static_cast<uint16_t>(0x2902)));
@@ -160,6 +192,7 @@ class CodexMicroBle::ServerCallbacks final : public BLEServerCallbacks {
       conn.timeout = 1000;   // 10 s (units of 10 ms)
       esp_err_t rc = esp_ble_gap_update_conn_params(&conn);
       Serial.printf("DBG update_conn_params rc=%d\n", static_cast<int>(rc));
+#endif
     }
     // macOS owns the first connection for HOGP. Keep advertising so the
     // companion can establish a second app-level connection to the private
@@ -300,10 +333,14 @@ void CodexMicroBle::begin() {
   input_ = hidService_->createCharacteristic(
       static_cast<uint16_t>(0x2A4D),
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
-  // CODEX_STOPWATCH_THIRD_PARTY: Windows bleak bridge clients subscribe to
-  // this input report without a macOS-style encrypted bond. The payload is
-  // the same non-sensitive vendor JSON used over the HID channel.
+  // macOS uses the encrypted HOGP bond. Windows bridge clients need plain
+  // access because they do not perform the same encryption handshake.
+#if defined(CODEX_STOPWATCH_MACOS)
+  input_->setAccessPermissions(ESP_GATT_PERM_READ_ENCRYPTED |
+                               ESP_GATT_PERM_WRITE_ENCRYPTED);
+#else
   input_->setAccessPermissions(ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE);
+#endif
   auto* inputReference =
       new BLEDescriptor(BLEUUID(static_cast<uint16_t>(0x2908)));
   const uint8_t inputReferenceValue[] = {kReportId, 0x01};
@@ -319,12 +356,14 @@ void CodexMicroBle::begin() {
       static_cast<uint16_t>(0x2A4D),
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE |
           BLECharacteristic::PROPERTY_WRITE_NR);
-  // CODEX_STOPWATCH_THIRD_PARTY: plain permissions, not ENCRYPTED. Windows
-  // hidbthle performs HID control-point/protocol writes before (or without)
-  // a full SMP encryption handshake on reconnect; an ENCRYPTED gate made the
-  // HID driver drop the link right after pairing. The payload is non-sensitive
-  // vendor JSON, so plain access is acceptable.
+  // macOS uses encrypted HID writes. Windows hidbthle may write before a full
+  // SMP encryption handshake, so the Windows build retains plain access.
+#if defined(CODEX_STOPWATCH_MACOS)
+  output->setAccessPermissions(ESP_GATT_PERM_READ_ENCRYPTED |
+                               ESP_GATT_PERM_WRITE_ENCRYPTED);
+#else
   output->setAccessPermissions(ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE);
+#endif
   auto* outputReference =
       new BLEDescriptor(BLEUUID(static_cast<uint16_t>(0x2908)));
   const uint8_t outputReferenceValue[] = {kReportId, 0x02};
@@ -369,6 +408,9 @@ void CodexMicroBle::begin() {
   hid_->reportMap(const_cast<uint8_t*>(kReportMap), sizeof(kReportMap));
 
   input_ = hid_->inputReport(kReportId);
+#if defined(CODEX_STOPWATCH_MACOS)
+  keyboardInput_ = hid_->inputReport(kKeyboardReportId);
+#endif
   BLECharacteristic* output = hid_->outputReport(kReportId);
   output->setCallbacks(new OutputCallbacks(*this));
   hid_->startServices();
@@ -396,10 +438,13 @@ void CodexMicroBle::begin() {
   // Requiring link encryption makes the first companion write establish the
   // same trusted BLE bond used by the HID reports. On macOS this also avoids a
   // separate, fragile name-based pairing step in System Settings.
-  // CODEX_STOPWATCH_THIRD_PARTY: Windows bleak clients (our companion) do not
-  // perform the macOS-style encrypted bond; the quota payload is a tiny,
-  // non-sensitive percentage + countdown, so plain writes are acceptable.
+  // The macOS companion shares the encrypted HID bond. The Windows companion
+  // uses plain writes because its BLE stack does not establish that bond.
+#if defined(CODEX_STOPWATCH_MACOS)
+  quotaWrite->setAccessPermissions(ESP_GATT_PERM_WRITE_ENCRYPTED);
+#else
   quotaWrite->setAccessPermissions(ESP_GATT_PERM_WRITE);
+#endif
   quotaWrite->setCallbacks(new QuotaCallbacks(*this));
 #if defined(CODEX_STOPWATCH_COMPACT_GATT)
   quotaService->start();
@@ -471,6 +516,25 @@ void CodexMicroBle::sendKey(const char* key, uint8_t action, int8_t agent) {
   sendJson(json);
   Serial.printf("HID key=%s action=%u\n", key, action);
 }
+
+#if defined(CODEX_STOPWATCH_MACOS)
+void CodexMicroBle::sendUndoShortcut() {
+  if (keyboardInput_ == nullptr || !connected()) {
+    Serial.println("HID keyboard undo skipped: not connected");
+    return;
+  }
+
+  uint8_t report[8] = {kLeftGuiModifier, 0, kKeyboardZ, 0, 0, 0, 0, 0};
+  keyboardInput_->setValue(report, sizeof(report));
+  keyboardInput_->notify();
+  delay(25);
+
+  memset(report, 0, sizeof(report));
+  keyboardInput_->setValue(report, sizeof(report));
+  keyboardInput_->notify();
+  Serial.println("HID keyboard shortcut=command+z");
+}
+#endif
 
 void CodexMicroBle::sendJoystick(float angle, float distance) {
   StaticJsonDocument<160> message;

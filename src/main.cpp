@@ -31,6 +31,10 @@ constexpr uint32_t kCompletionBannerMs = 5000;
 constexpr uint32_t kVoiceTapBannerMs = 900;
 constexpr uint32_t kVoiceClickPulseMs = 70;
 constexpr uint32_t kTouchKeyPulseMs = 55;
+#if defined(CODEX_STOPWATCH_MACOS)
+constexpr uint32_t kBootBranchPulseMs = 70;
+constexpr uint32_t kBootShortPressMaxMs = 650;
+#endif
 // CODEX_STOPWATCH_THIRD_PARTY: raised from upstream's 52 to 100. On the
 // Waveshare 1.75C the touch digitizer jitters enough that a tap on the large
 // center Send dial (radius 104) often drifts past 52px, which the swipe
@@ -92,10 +96,14 @@ constexpr float kPi = 3.14159265358979323846f;
 constexpr uint8_t kCompletionChimeVolume = 160;
 #endif
 
+#if defined(CODEX_STOPWATCH_MACOS)
+// Observed on this Mac: ACT09 is Branch and ACT10 is the held Voice action.
+constexpr char kLeftMicSwitch[] = "ACT09";
+constexpr char kVoiceChatCommandKey[] = "ACT10";
+#else
 constexpr char kLeftMicSwitch[] = "ACT10";
-// ChatGPT 26.727 exposes one combined Mic key but no independent ACT10/ACT11
-// switch setting. Use the fourth configurable Command Key for Voice Chat.
 constexpr char kVoiceChatCommandKey[] = "ACT09";
+#endif
 constexpr char kSendKey[] = "ACT12";
 const char* kAgentKeys[] = {"AG00", "AG01", "AG02", "AG03", "AG04", "AG05"};
 
@@ -114,13 +122,18 @@ bool touchSendPressed = false;
 bool touchTracking = false;
 bool voiceTapBannerVisible = false;
 bool voiceClickReleasePending = false;
+bool powerVoiceHeld = false;
+uint32_t powerVoiceConnectionEpoch = 0;
 // CODEX_STOPWATCH_THIRD_PARTY: emulated left/right side keys via long-press.
 bool touchSideLeftActive = false;   // left band long-press -> Push to talk
 bool touchSideRightActive = false;  // right band long-press -> Voice chat
-// CODEX_STOPWATCH_THIRD_PARTY: Waveshare board buttons (BOOT=GPIO0 PTT,
-// PWR=AXP2101 PEK voice-chat toggle).
+// CODEX_STOPWATCH_THIRD_PARTY: Waveshare board buttons. Their report IDs are
+// selected above for the host-specific ChatGPT mapping.
 bool bootButtonPressed = false;
 uint32_t bootButtonChangedAtMs = 0;
+#if defined(CODEX_STOPWATCH_MACOS)
+uint32_t bootButtonPressedAtMs = 0;
+#endif
 int8_t activeTouchAgent = -1;
 int16_t touchStartX = 0;
 int16_t touchStartY = 0;
@@ -221,6 +234,8 @@ void stopHaptic();
 void pressMicSwitch(const char* key, bool& pressed);
 void releaseMicSwitch(const char* key, bool& pressed);
 void beginVoiceChatClick();
+void togglePowerVoiceHold();
+void resetPowerVoiceHoldIfConnectionChanged();
 void enterDeskSleep();
 void wakeDeskSleep();
 [[noreturn]] void enterTravelPowerOff();
@@ -248,7 +263,10 @@ void setPanelReset(bool high) {
 }
 
 void enterDeskSleep() {
-  if (deskSleeping || leftPressed || rightPressed || touchTracking) return;
+  if (deskSleeping || leftPressed || rightPressed || powerVoiceHeld ||
+      touchTracking) {
+    return;
+  }
   stopHaptic();
 #if !defined(CODEX_STOPWATCH_USB_MIC)
   speakerSuspended = M5.Speaker.isRunning();
@@ -411,8 +429,10 @@ bool noteActivity() {
 }
 
 void updateIdleDimming() {
-  // A held mic button or an ongoing touch counts as continuous use.
-  if (leftPressed || rightPressed || touchTracking) lastActivityMs = millis();
+  // A held mic/Voice action or an ongoing touch counts as continuous use.
+  if (leftPressed || rightPressed || powerVoiceHeld || touchTracking) {
+    lastActivityMs = millis();
+  }
   const uint32_t idleMs = millis() - lastActivityMs;
   const uint32_t dimAfterMs = docked ? kDockDimAfterMs : kBatteryDimAfterMs;
   const uint32_t sleepAfterMs =
@@ -455,6 +475,35 @@ void updateVoiceChatClick() {
   }
   codex.sendKey(kVoiceChatCommandKey, 0);
   voiceClickReleasePending = false;
+}
+
+void togglePowerVoiceHold() {
+  if (powerVoiceHeld) {
+    codex.sendKey(kVoiceChatCommandKey, 0);
+    powerVoiceHeld = false;
+    Serial.printf("BUTTON pwr key=%s action=release\n",
+                  kVoiceChatCommandKey);
+    return;
+  }
+
+  const CodexMicroState current = codex.snapshot();
+  codex.sendKey(kVoiceChatCommandKey, 1);
+  powerVoiceHeld = true;
+  powerVoiceConnectionEpoch = current.connectionEpoch;
+  Serial.printf("BUTTON pwr key=%s action=hold epoch=%lu\n",
+                kVoiceChatCommandKey,
+                static_cast<unsigned long>(powerVoiceConnectionEpoch));
+}
+
+void resetPowerVoiceHoldIfConnectionChanged() {
+  if (!powerVoiceHeld) return;
+  const CodexMicroState current = codex.snapshot();
+  if (current.connected &&
+      current.connectionEpoch == powerVoiceConnectionEpoch) {
+    return;
+  }
+  powerVoiceHeld = false;
+  Serial.println("BUTTON pwr voice hold cleared after BLE change");
 }
 
 dashboard::ThreadVisual threadVisual(const ThreadLight& light) {
@@ -512,7 +561,9 @@ dashboard::State dashboardState() {
   ui.quotaStale = health.quota == connection_health::Quota::Stale;
   ui.remainingPercent = state.quota.remainingPercent;
   ui.resetInSeconds = quotaResetRemaining();
-  ui.leftPressed = leftPressed;
+  // The Mac PWR button latches the held Voice action between two short
+  // presses. Reuse the existing center LISTENING treatment for that state.
+  ui.leftPressed = leftPressed || powerVoiceHeld;
   ui.rightPressed = rightPressed || voiceTapBannerVisible;
   ui.sendPressed = touchSendPressed;
   ui.activeTouchAgent = touchAgentPressed ? activeTouchAgent : -1;
@@ -881,12 +932,17 @@ void releaseControlsForPowerOff() {
     codex.sendKey(kVoiceChatCommandKey, 0);
     voiceClickReleasePending = false;
   }
+  if (powerVoiceHeld) {
+    codex.sendKey(kVoiceChatCommandKey, 0);
+    powerVoiceHeld = false;
+  }
   // CODEX_STOPWATCH_THIRD_PARTY: clear emulated side-key state.
   touchSideLeftActive = false;
   touchSideRightActive = false;
-  // CODEX_STOPWATCH_THIRD_PARTY: release a held BOOT (PTT) button.
   if (bootButtonPressed) {
+#if !defined(CODEX_STOPWATCH_MACOS)
     codex.sendKey(kLeftMicSwitch, 0);
+#endif
     bootButtonPressed = false;
   }
   if (activeSwipe != touch_gesture::Direction::None) {
@@ -1004,13 +1060,15 @@ void updatePowerButton() {
 }
 
 // CODEX_STOPWATCH_THIRD_PARTY: Waveshare 1.75C board buttons.
-//   BOOT (GPIO0, active low): hold = Push to talk (ACT10), like C152 left key.
-//   PWR  (AXP2101 PEK): short press = toggle voice chat (ACT09), like C152
-//        right key. Long-press PEK is left to AXP2101 defaults (power off).
+//   BOOT (GPIO0, active low): macOS sends one short ACT09 Branch click or a
+//        long-press Command+Z undo; other hosts retain held ACT10 Push to talk.
+//   PWR  (AXP2101 PEK): on this Mac, the first short press holds ACT10 Voice
+//        and the next releases it. Other host builds retain the normal click.
+//        Long press powers off and releases Voice.
 void updateBoardButtons() {
   const uint32_t now = millis();
 
-  // --- BOOT button as Push to talk (debounced, level-triggered) ---
+  // --- BOOT button: host-specific Branch click or held Push to talk ---
   const bool bootRaw = digitalRead(kBootButtonPin) == LOW;
   if (bootRaw != bootButtonPressed) {
     if (now - bootButtonChangedAtMs >= kBootButtonDebounceMs) {
@@ -1018,24 +1076,46 @@ void updateBoardButtons() {
       bootButtonChangedAtMs = now;
       if (bootButtonPressed) {
         noteActivity();  // acts even from a dark screen
+#if defined(CODEX_STOPWATCH_MACOS)
+        bootButtonPressedAtMs = now;
+#else
         Serial.printf("BUTTON boot key=%s action=press\n", kLeftMicSwitch);
         pressMicSwitch(kLeftMicSwitch, leftPressed);
+#endif
       } else {
+#if defined(CODEX_STOPWATCH_MACOS)
+        const uint32_t heldMs = now - bootButtonPressedAtMs;
+        if (heldMs <= kBootShortPressMaxMs) {
+          Serial.printf("BUTTON boot key=%s action=click held=%lums\n",
+                        kLeftMicSwitch, static_cast<unsigned long>(heldMs));
+          codex.sendKey(kLeftMicSwitch, 1);
+          delay(kBootBranchPulseMs);
+          codex.sendKey(kLeftMicSwitch, 0);
+        } else {
+          Serial.printf("BUTTON boot action=undo held=%lums\n",
+                        static_cast<unsigned long>(heldMs));
+          codex.sendUndoShortcut();
+        }
+#else
         Serial.printf("BUTTON boot key=%s action=release\n", kLeftMicSwitch);
         releaseMicSwitch(kLeftMicSwitch, leftPressed);
+#endif
       }
     }
   } else {
     bootButtonChangedAtMs = now;
   }
 
-  // --- PWR button (AXP2101 PEK) as voice-chat toggle ---
+  // --- PWR button (AXP2101 PEK) as a short-click action ---
   if (axpReady) {
     const uint8_t pek = axp::pekPress();  // 0=none 1=long 2=short (auto-clear)
     if (pek == 2) {  // short press
       noteActivity();
-      Serial.printf("BUTTON pwr key=%s action=click\n", kVoiceChatCommandKey);
+#if defined(CODEX_STOPWATCH_MACOS)
+      togglePowerVoiceHold();
+#else
       beginVoiceChatClick();
+#endif
       drawScreen();
     } else if (pek == 1) {  // long press -> travel power off
       Serial.println("BUTTON pwr long-press -> travel off");
@@ -1168,7 +1248,7 @@ void setup() {
     }
   }
   // CODEX_STOPWATCH_THIRD_PARTY: Waveshare BOOT button (GPIO0, active low,
-  // pulled up) as Push to talk. Keep download mode working: esptool holds
+  // pulled up) as a host-specific action. Keep download mode working: esptool holds
   // GPIO0 low during reset, which this poll cannot interfere with.
   pinMode(kBootButtonPin, INPUT_PULLUP);
   bootButtonChangedAtMs = millis();
@@ -1211,8 +1291,9 @@ void setup() {
 void loop() {
   M5.update();
   codex.poll();
+  resetPowerVoiceHoldIfConnectionChanged();
   updatePowerButton();
-  // CODEX_STOPWATCH_THIRD_PARTY: Waveshare board buttons (BOOT PTT / PWR VC).
+  // CODEX_STOPWATCH_THIRD_PARTY: Waveshare board buttons (BOOT branch / PWR voice).
   updateBoardButtons();
 
   const auto touch = M5.Touch.getDetail();
